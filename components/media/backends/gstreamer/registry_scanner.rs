@@ -4,13 +4,56 @@
 
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::sync::LazyLock;
+use std::sync::Mutex;
 
 // The GStreamer registry holds the metadata of the set of plugins available in the host.
 // This scanner is used to lazily analyze the registry and to provide information about
 // the set of supported mime types and codecs that the backend is able to deal with.
-pub static GSTREAMER_REGISTRY_SCANNER: LazyLock<GStreamerRegistryScanner> =
-    LazyLock::new(GStreamerRegistryScanner::new);
+//
+// The scan must not be memoized forever: plugins are registered dynamically (the
+// backend loads them one by one at initialization), so a scan taken while the
+// registry is still being populated would permanently under-report support. The
+// registry exposes a generation counter (the "feature list cookie") that changes
+// whenever features are added or removed; the cached scan is rebuilt whenever the
+// cookie no longer matches.
+pub static GSTREAMER_REGISTRY_SCANNER: CachedRegistryScanner = CachedRegistryScanner::new();
+
+pub struct CachedRegistryScanner {
+    cached: Mutex<Option<(u32, GStreamerRegistryScanner)>>,
+}
+
+impl CachedRegistryScanner {
+    const fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn is_container_type_supported(&self, container_type: &str) -> bool {
+        self.with_scanner(|scanner| scanner.is_container_type_supported(container_type))
+    }
+
+    pub fn are_all_codecs_supported(&self, codecs: &Vec<&str>) -> bool {
+        self.with_scanner(|scanner| scanner.are_all_codecs_supported(codecs))
+    }
+
+    fn with_scanner<R>(&self, callback: impl FnOnce(&GStreamerRegistryScanner) -> R) -> R {
+        let cookie = gstreamer::Registry::get().feature_list_cookie();
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*cached {
+            Some((cached_cookie, scanner)) if *cached_cookie == cookie => callback(scanner),
+            _ => {
+                let scanner = GStreamerRegistryScanner::new();
+                let result = callback(&scanner);
+                *cached = Some((cookie, scanner));
+                result
+            },
+        }
+    }
+}
 
 pub struct GStreamerRegistryScanner {
     supported_mime_types: HashSet<&'static str>,
@@ -32,7 +75,12 @@ impl GStreamerRegistryScanner {
     }
 
     fn is_codec_supported(&self, codec: &str) -> bool {
-        self.supported_codecs.contains(codec)
+        self.supported_codecs
+            .iter()
+            .any(|entry| match entry.strip_suffix('*') {
+                Some(prefix) => codec.starts_with(prefix),
+                None => codec == *entry,
+            })
     }
 
     pub fn are_all_codecs_supported(&self, codecs: &Vec<&str>) -> bool {
@@ -254,7 +302,7 @@ fn has_element_for_media_type(
     match gstreamer::caps::Caps::from_str(media_type) {
         Ok(caps) => {
             for factory in factories {
-                if factory.can_sink_all_caps(&caps) {
+                if factory.can_sink_any_caps(&caps) {
                     return true;
                 }
             }
